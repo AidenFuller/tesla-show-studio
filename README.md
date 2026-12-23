@@ -3,6 +3,8 @@
 A timeline editor for Tesla light shows, with a 3D preview of the car. It opens and saves xLights
 sequences (`.xsq`) and exports the `LightShow` folder the car plays from a USB drive.
 
+Needs [Node.js](https://nodejs.org) 24.15 or later in the 24 series, or 26 and up.
+
     npm install
     npm run dev                # http://127.0.0.1:5210
 
@@ -35,3 +37,8 @@ aren't drawn, and **Export for USB leaves them out**: render those shows in xLig
 
 The car models are Tesla's property. They're for previews on your own computer: `public/models` and `dist` are
 ignored by git, and neither should be shared or hosted.
+
+## License
+
+MIT (`LICENSE`). The parts from Carreographer are under its own MIT license (`LICENSE-carreographer`). Neither
+covers the car models.
