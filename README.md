@@ -4,11 +4,19 @@ A timeline editor for Tesla light shows, with a 3D preview of the car. It opens 
 sequences (`.xsq`) and exports the `LightShow` folder the car plays from a USB drive.
 
     npm install
-    npm run cars -- y_high     # the 2020-2024 Model Y (others: node tools/get-cars.mjs help)
     npm run dev                # http://127.0.0.1:5210
 
 Shows live in `~/tesla-light-show`; set `SHOWS_DIR` to use another folder. Saving keeps the previous version
 as `.xsq.bak`. The app only listens on this computer.
+
+To turn a show into the car's file without opening the app or xLights: `node tools/render.mjs show.xsq out.fseq`
+
+## Cars
+
+**Cars** picks what the preview shows: one to five cars, from the crowd's left to right, and a paint for each. The
+app downloads a car's model (from Carreographer's releases) the first time you pick it; `npm run cars -- cybertruck` gets
+one ahead of time. Every car plays the same show, each with the lights and moving parts it has, so one exported
+`LightShow` folder goes on every car's drive.
 
 ## What it edits
 
@@ -21,7 +29,7 @@ aren't drawn, and **Export for USB leaves them out**: render those shows in xLig
 - `src/show`: the show itself. `xsq.ts` reads and writes xLights files, `render.ts` turns them into light data,
   `fseq.ts` writes the car's file, `lanes.ts` lays out the timeline.
 - `src/app/store.ts`: the open show, undo and every edit. `src/ui`: the interface.
-- `src/viewer`, `src/engine`, `src/app/player.ts`, `src/app/models.ts`: from
+- `src/ui/Lineup.tsx`, `src/viewer`, `src/engine`, `src/app/player.ts`, `src/app/models.ts`: from
   [Carreographer](https://github.com/MatthewHager/carreographer) by Matthew Hager (MIT, `LICENSE-carreographer`).
 - `npm test` compares this app's light data with xLights' own renders, when they're in `tests/fixtures`.
 

@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
-import { loadModel, loadPaints, paintLabel } from '@/app/models';
+import { DEFAULT_PAINT } from '@/app/lineup';
+import { loadModel, loadPaints } from '@/app/models';
 import { store } from '@/app/store';
-import { VEHICLES, type AppModelId } from '@/engine/vehicles';
+import { lineupCars } from '@/engine/vehicles';
 import { colourHex, isEditable, levelOf, levels, LIGHT, MOVE, nearest, paletteFor, settingsFor, type Command } from '@/show/effects';
 import { kindOf, moveCounts } from '@/show/lanes';
-import { FILES } from '@/viewer/car/appBody';
 import type { Paint } from '@/viewer/paints';
 import { CarRig } from '@/viewer/rig';
-import { Viewer, type CameraPreset } from '@/viewer/viewer';
+import { CAMERA_PRESETS, Viewer, type CameraPreset } from '@/viewer/viewer';
+import { LineupEditor } from './Lineup';
 import { Timeline } from './timeline';
 
 const useStore = () => useSyncExternalStore(store.subscribe, store.get);
@@ -23,14 +24,15 @@ export function App() {
   const s = useStore();
   const [dialog, setDialog] = useState<'open' | 'new' | 'beats' | 'keys' | null>('open');
   const [split, setSplit] = useState(() => Number(localStorage.getItem('split')) || 0.5);
-  const [hint, setHint] = useState('');
+  const [hint, setHint] = useState(''), [showCars, setShowCars] = useState(() => localStorage.getItem('showCars') !== 'no');
   const line = useRef<Timeline | null>(null);
   useEffect(() => { document.title = s.seq ? `${s.dirty ? '• ' : ''}${showName(s.path)} – Show Studio` : 'Show Studio'; }, [s.seq, s.dirty, s.path]);
   useEffect(() => {
     const leave = (e: BeforeUnloadEvent) => { if (store.state.dirty) e.preventDefault(); };
     const key = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement;
-      if (dialog || el.closest('input:not([type=range]):not([type=color]),select,textarea')) return;
+      if (dialog || el.closest('input:not([type=range]):not([type=color]):not([type=radio]),select,textarea')) return;
+      if (el.closest('[type=radio]') && e.key.startsWith('Arrow')) return;
       const k = e.key.toLowerCase(), cmd = e.ctrlKey || e.metaKey, p = store.player;
       const done = () => e.preventDefault();
       if (cmd && k === 's') { done(); run(store.save()); } else if (cmd && k === 'z') { done(); if (e.shiftKey) store.redo(); else store.undo(); } else if (cmd && k === 'y') { done(); store.redo(); }
@@ -59,11 +61,12 @@ export function App() {
         <strong className="title">{s.seq ? showName(s.path) : 'Show Studio'}{s.dirty && <i title="Unsaved changes"> edited</i>}</strong>
         <span className="grow" />
         <button disabled={!s.canUndo} onClick={() => store.undo()}>Undo</button><button disabled={!s.canRedo} onClick={() => store.redo()}>Redo</button>
+        <button aria-pressed={showCars} title="Choose the cars in the preview" onClick={() => { setShowCars(!showCars); localStorage.setItem('showCars', showCars ? 'no' : 'yes'); }}>Cars</button>
         <button onClick={() => setDialog('keys')}>Shortcuts</button>
         <button disabled={!s.seq || !s.dirty} onClick={() => run(store.save())}>Save</button>
         <button className="main" disabled={!s.seq} onClick={() => run(store.exportUsb())}>Export for USB</button>
       </header>
-      <div className="upper" style={{ flexBasis: `${split * 100}%` }}><Stage /><Inspector /></div>
+      <div className="upper" style={{ flexBasis: `${split * 100}%` }}>{showCars && <LineupEditor lineup={s.lineup} />}<Stage /><Inspector /></div>
       <div className="split" onPointerDown={resize} role="separator" aria-label="Resize the preview" />
       <Transport line={line} onBeats={() => setDialog('beats')} />
       <Lines line={line} onHint={setHint} />
@@ -88,39 +91,47 @@ function brushKey(k: string) {
 const apply = (kind: string, level: number) => store.change((fx, k) => (k === kind && isEditable(fx) ? { ...fx, settings: settingsFor(level), palette: paletteFor(colourHex(fx)) } : fx));
 
 function Stage() {
-  const s = useStore(), box = useRef<HTMLDivElement>(null), rig = useRef<CarRig | null>(null), viewer = useRef<Viewer | null>(null);
-  const [cars, setCars] = useState<string[]>([]), [paints, setPaints] = useState<Paint[]>([]), [paint, setPaint] = useState(() => localStorage.getItem('paint') ?? ''), [problem, setProblem] = useState(''), [cam, setCam] = useState('3/4');
+  const s = useStore(), box = useRef<HTMLDivElement>(null), rigs = useRef<CarRig[]>([]), viewer = useRef<Viewer | null>(null);
+  const { cars, paints } = s.lineup, views = cars.length > 1 ? CAMERA_PRESETS : VIEWS;
+  const [table, setTable] = useState<Paint[]>([]), [status, setStatus] = useState(''), [cam, setCam] = useState('3/4'), [no3d, setNo3d] = useState(false);
+  const paintAll = () => rigs.current.forEach((r, i) => r.setPaint(cars[i] === 'C' ? null : table.find((p) => p.name === paints[i]) ?? table.find((p) => p.name === DEFAULT_PAINT) ?? null));
+  const painter = useRef(paintAll); painter.current = paintAll;
   useEffect(() => {
-    void fetch('/api/cars').then((r) => r.json()).then((c: string[]) => setCars(c)); void loadPaints().then(setPaints);
-    try { viewer.current = new Viewer(box.current!); } catch { setProblem("This browser can't show 3D. Turn on WebGL or try another browser."); return; }
+    void loadPaints().then(setTable);
+    try { viewer.current = new Viewer(box.current!); } catch { setNo3d(true); return; }
     const v = viewer.current;
-    v.onTick = () => { const t = store.player.now(); rig.current?.setFrame(Math.min(store.state.n - 1, Math.floor(t * 50)), t); };
-    return () => { v.dispose(); viewer.current = null; };
+    v.onTick = () => { const t = store.player.now(), f = Math.min(store.state.n - 1, Math.floor(t * 50)); for (const r of rigs.current) r.setFrame(f, t); };
+    const off = store.player.subscribe(() => { if (store.player.playing) v.armPerfCheck(); });
+    return () => { off(); v.dispose(); viewer.current = null; rigs.current = []; };
   }, []);
   useEffect(() => {
-    let off = false;
-    void loadModel(s.car).then((gltf) => {
-      if (off || !viewer.current) return;
-      if (!gltf) return setProblem('The car model is missing. Run: npm run cars -- ' + s.car);
-      const r = new CarRig('', { id: s.car, gltf }); rig.current = r;
-      viewer.current.setCars([r]); viewer.current.flyTo(VIEWS[0]!, true); setProblem('');
-      r.setShow(store.state.n ? store.state.frames : undefined, store.state.n);
-      setPaint((p) => { r.setPaint(paints.find((x) => x.name === p) ?? null); return p; });
+    let live = true;
+    const line = lineupCars(cars), kinds = [...new Map(line.map(([, v]) => [v.body, v])).values()];
+    // a car that's new here is downloaded first, which can take a while
+    const slow = setTimeout(() => setStatus(`Getting the ${kinds.map((v) => v.label).join(', ')}…`), 400);
+    void Promise.all(kinds.map((v) => loadModel(v.body))).then((gltfs) => {
+      if (!live) return;
+      clearTimeout(slow);
+      const v = viewer.current, missing = kinds.filter((_, i) => !gltfs[i]);
+      if (!v) return;
+      if (missing.length) return setStatus(`Couldn't get the ${missing.map((m) => m.label).join(', ')}. Check your connection and pick it again, or run: npm run cars -- ${missing.map((m) => m.body).join(' ')}`);
+      const resized = v.carCount !== cars.length, first = !v.hasCars, byId = new Map(kinds.map((k, i) => [k.body, gltfs[i]!]));
+      rigs.current = line.map(([name, k]) => new CarRig(name, { id: k.body, gltf: byId.get(k.body)! }));
+      v.setCars(rigs.current); setStatus('');
+      if (resized) { const to = views.find((c) => c.name === cam) ?? views[0]!; setCam(to.name); v.flyTo(to, first); }
+      for (const r of rigs.current) r.setShow(store.state.n ? store.state.frames : undefined, store.state.n);
+      painter.current();
     });
-    return () => { off = true; };
-  }, [s.car]);
-  useEffect(() => { rig.current?.setShow(s.n ? s.frames : undefined, s.n); }, [s.frames, s.n]);
-  useEffect(() => { rig.current?.setPaint(paints.find((x) => x.name === paint) ?? null); localStorage.setItem('paint', paint); }, [paint, paints]);
-  const have = Object.values(VEHICLES).filter((v) => cars.includes(FILES[v.body]));
+    return () => { live = false; clearTimeout(slow); };
+  }, [cars]);
+  useEffect(() => { for (const r of rigs.current) r.setShow(s.n ? s.frames : undefined, s.n); }, [s.frames, s.n]);
+  useEffect(() => { if (rigs.current.length === cars.length) painter.current(); }, [cars, paints, table]);
+  const problem = no3d ? "This browser can't show 3D. Turn on WebGL or try another browser." : status;
   return (
     <section className="stage" aria-label="Preview">
       <div ref={box} className="canvas" />
-      {problem && <p className="problem">{problem}</p>}
-      <div className="views">{VIEWS.map((c) => <button key={c.name} aria-pressed={cam === c.name} onClick={() => { setCam(c.name); viewer.current?.flyTo(c); }}>{c.name}</button>)}</div>
-      <div className="carpick">
-        {have.length > 1 ? <select aria-label="Car" value={s.car} onChange={(e) => store.setCar(e.target.value as AppModelId)}>{have.map((v) => <option key={v.body} value={v.body}>{v.label}</option>)}</select> : <span>{have[0]?.label}</span>}
-        <select aria-label="Paint" value={paint} onChange={(e) => setPaint(e.target.value)}><option value="">Standard paint</option>{paints.map((p) => <option key={p.name} value={p.name}>{paintLabel(p.name)}</option>)}</select>
-      </div>
+      {problem && <p className="problem" role="status"><span>{problem}</span></p>}
+      <div className="views">{views.map((c) => <button key={c.name} aria-pressed={cam === c.name} onClick={() => { setCam(c.name); viewer.current?.flyTo(c); }}>{c.name}</button>)}</div>
     </section>
   );
 }
@@ -180,9 +191,9 @@ function Transport({ line, onBeats }: { line: React.RefObject<Timeline | null>; 
   );
 }
 function Lines({ line, onHint }: { line: React.RefObject<Timeline | null>; onHint: (t: string) => void }) {
-  const ref = useRef<HTMLCanvasElement>(null);
-  useEffect(() => { const t = new Timeline(ref.current!); t.onHint = onHint; line.current = t; return () => t.dispose(); }, []);
-  return <canvas ref={ref} className="lines" tabIndex={0} aria-label="Timeline" />;
+  const ref = useRef<HTMLCanvasElement>(null), bar = useRef<HTMLDivElement>(null);
+  useEffect(() => { const t = new Timeline(ref.current!, bar.current!); t.onHint = onHint; line.current = t; return () => t.dispose(); }, []);
+  return <><canvas ref={ref} id="timeline" className="lines" tabIndex={0} aria-label="Timeline" /><div ref={bar} className="hbar" role="scrollbar" aria-label="Scroll through the song" aria-controls="timeline" aria-orientation="horizontal" aria-valuemin={0} aria-valuemax={100} aria-valuenow={0}><i /><b /></div></>;
 }
 
 function Dialog({ title, close, children }: { title: string; close: () => void; children: ReactNode }) {
@@ -217,6 +228,6 @@ function BeatsDialog({ close }: { close: () => void }) {
     <button className="main" disabled={!(v >= 30 && v <= 300 && f >= 0)}>Add beats</button></form></Dialog>;
 }
 function KeysDialog({ close }: { close: () => void }) {
-  const rows = [['Space', 'Play or pause'], ['Drag in a lane', 'Add an effect'], ['Drag an effect or its edge', 'Move or resize it'], ['Shift-drag', 'Select several'], ['Shift-click', 'Add to the selection'], ['Left and Right', 'Nudge by 20 ms, or 100 ms with Shift'], ['Ctrl+C, Ctrl+X, Ctrl+V', 'Copy, cut, paste at the playhead'], ['Ctrl+Z, Ctrl+Shift+Z', 'Undo, redo'], ['Ctrl+S', 'Save'], ['Delete', 'Remove the selection'], ['Scroll, Shift+scroll', 'Move through lanes, move through time'], ['Ctrl+scroll', 'Zoom']];
+  const rows = [['Space', 'Play or pause'], ['Drag in a lane', 'Add an effect'], ['Drag an effect or its edge', 'Move or resize it'], ['Shift-drag', 'Select several'], ['Shift-click', 'Add to the selection'], ['Left and Right', 'Nudge by 20 ms, or 100 ms with Shift'], ['Ctrl+C, Ctrl+X, Ctrl+V', 'Copy, cut, paste at the playhead'], ['Ctrl+Z, Ctrl+Shift+Z', 'Undo, redo'], ['Ctrl+S', 'Save'], ['Delete', 'Remove the selection'], ['Scroll, Shift+scroll', 'Move through lanes, move through time'], ['Drag the bar under the timeline', 'Move through time without moving the playhead'], ['Drag along the time ruler', 'Scrub; hold at either end to keep going'], ['Ctrl+scroll', 'Zoom']];
   return <Dialog title="Shortcuts" close={close}><table><tbody>{rows.map(([k, d]) => <tr key={k}><th>{k}</th><td>{d}</td></tr>)}<tr><th>Tesla's xLights keys</th><td>{LIGHT.map((c) => `${c.key} ${c.label.toLowerCase()}`).join(', ')}. For moving parts: {MOVE.map((c) => `${c.key} ${c.label.toLowerCase()}`).join(', ')}.</td></tr></tbody></table></Dialog>;
 }

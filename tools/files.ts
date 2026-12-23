@@ -5,9 +5,9 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import type { Plugin } from 'vite';
+import { CAR_FILES, CARS_DIR, getCarFile } from './cars';
 
 const ROOT = path.resolve(process.env.SHOWS_DIR ?? path.join(os.homedir(), 'tesla-light-show'));
-const CARS = path.resolve(import.meta.dirname, '../public/models/tesla-app');
 const READ = /\.(xsq|fseq|wav|mp3)$/i, WRITE = /\.(xsq|fseq|wav|mp3)$/i, MAX = 512 * 1024 * 1024;
 const TYPES: Record<string, string> = { '.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.xsq': 'text/xml; charset=utf-8' };
 
@@ -45,7 +45,23 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   const json = (v: unknown) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(v)); };
   if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(req.headers.host ?? '')) throw new Refused(403, 'Local use only.');
   if (req.method === 'GET' && url.pathname === '/api/shows') return json({ root: ROOT, shows: await list() });
-  if (req.method === 'GET' && url.pathname === '/api/cars') return json(await fs.readdir(CARS).catch(() => []));
+  // from the folder itself: `vite preview` would only have the models there were at the last build
+  const model = /^\/models\/tesla-app\/(\w+\.(?:glb|json))$/.exec(url.pathname)?.[1];
+  if (model && req.method === 'GET') {
+    if (model === 'paints.json') await getCarFile(model).catch(() => false);      // tiny, and every car's paints need it
+    const file = path.join(CARS_DIR, model), stat = await fs.stat(file).catch(() => { throw new Refused(404, 'Not downloaded.'); });
+    res.setHeader('content-type', model.endsWith('.json') ? 'application/json' : 'model/gltf-binary');
+    res.setHeader('content-length', stat.size); res.setHeader('cache-control', 'no-store');
+    createReadStream(file).pipe(res);
+    return;
+  }
+  if (req.method === 'POST' && url.pathname === '/api/cars') {
+    if (req.headers['x-show-studio'] !== '1') throw new Refused(403, 'Not from the app.');
+    const id = url.searchParams.get('car') ?? '';
+    if (!Object.hasOwn(CAR_FILES, id)) throw new Refused(400, 'No such car.');
+    await getCarFile(CAR_FILES[id]!);
+    return json({ ok: true });
+  }
   if (url.pathname !== '/api/file') throw new Refused(404, 'Not found.');
   if (req.method === 'GET') {
     const file = await inside(rel, READ), stat = await fs.stat(file).catch(() => { throw new Refused(404, 'File not found.'); });
@@ -73,7 +89,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
 export function showFiles(): Plugin {
   const use = (server: { middlewares: { use(fn: (req: IncomingMessage, res: ServerResponse, next: () => void) => void): unknown } }) => {
     server.middlewares.use((req, res, next) => {
-      if (!req.url?.startsWith('/api/')) return next();
+      if (!/^\/(api|models\/tesla-app)\//.test(req.url ?? '')) return next();
       handle(req, res).catch((e: unknown) => { res.statusCode = e instanceof Refused ? e.status : 500; res.end(e instanceof Error ? e.message : 'Failed'); });
     });
   };

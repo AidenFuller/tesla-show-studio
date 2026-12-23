@@ -1,18 +1,17 @@
 // The open show, what's selected, undo, and every edit. Views subscribe; snapshots are immutable.
-import { HARDWARE, playback, type Playback } from '@/viewer/playback';
-import type { AppModelId } from '@/engine/vehicles';
 import { writeFseq } from '@/show/fseq';
 import { joinSides, kindOf, type Kind } from '@/show/lanes';
 import { render } from '@/show/render';
 import { canRender, LIGHT, MOVE, paletteFor, settingsFor } from '@/show/effects';
 import { blankXsq, newId, parseXsq, timingKey, writeXsq, type Fx, type Rows, type Sequence } from '@/show/xsq';
+import { savedLineup, saveLineup, type Lineup } from './lineup';
 import { Player } from './player';
 
 export interface Brush { light: number; move: number; colour: string; from: number; to: number }
 export interface State {
-  seq: Sequence | null; path: string; rows: Rows; selected: ReadonlySet<number>; dirty: boolean; car: AppModelId;
+  seq: Sequence | null; path: string; rows: Rows; selected: ReadonlySet<number>; dirty: boolean; lineup: Lineup;
   brush: Brush; snap: number; track: string; wave: Float32Array | null; audioRate: number | null; audioName: string; message: { text: string; bad?: boolean } | null;
-  frames: Uint8Array; n: number; play: Playback | null; canUndo: boolean; canRedo: boolean;
+  frames: Uint8Array; n: number; canUndo: boolean; canRedo: boolean;
 }
 type Edit = (layer: readonly Fx[], key: string, index: number) => readonly Fx[];
 const FRAME = 20, frame = (ms: number) => Math.round(ms / FRAME) * FRAME;
@@ -21,8 +20,8 @@ export const PEAKS = 200;       // waveform points a second
 
 class Store {
   readonly player = new Player();
-  state: State = { seq: null, path: '', rows: {}, selected: new Set(), dirty: false, car: 'y_high', brush: { light: 0, move: 0, colour: '#34BEED', from: 100, to: 100 },
-    snap: 4, track: '', wave: null, audioRate: null, audioName: '', message: null, frames: new Uint8Array(0), n: 0, play: null, canUndo: false, canRedo: false };
+  state: State = { seq: null, path: '', rows: {}, selected: new Set(), dirty: false, lineup: savedLineup(), brush: { light: 0, move: 0, colour: '#34BEED', from: 100, to: 100 },
+    snap: 4, track: '', wave: null, audioRate: null, audioName: '', message: null, frames: new Uint8Array(0), n: 0, canUndo: false, canRedo: false };
   private audio: ArrayBuffer | null = null;
   private seen = 0;
   private past: Rows[] = [];
@@ -89,15 +88,15 @@ class Store {
     const at = await put(`LightShow/${name}${ext}`, this.audio);
     const where = at.full.slice(0, at.full.lastIndexOf('/'));
     if (audioRate && audioRate !== 44100) this.say(`Exported to ${where}, but the song is ${audioRate / 1000} kHz. Tesla needs 44.1 kHz or it drifts out of sync.`, true);
-    else this.say(`Exported to ${where}. Copy that whole folder to your USB drive.`);
+    else this.say(this.state.lineup.cars.length > 1 ? `Exported to ${where}. Copy that whole folder to a USB drive for each car, then schedule the same start time on each in the Tesla app.` : `Exported to ${where}. Copy that whole folder to your USB drive.`);
   }
 
   // ---- edits ----
   private refresh() {
-    const { seq, rows, car } = this.state;
+    const { seq, rows } = this.state;
     if (!seq) return;
     const { frames, n } = render([...seq.models, ...Object.keys(rows).filter((k) => !k.startsWith('timing:') && !seq.rows[k])], rows, seq.durationMs);
-    this.set({ frames, n, play: playback(frames, n, HARDWARE[car]), dirty: rows !== this.savedRows, canUndo: this.past.length > 0, canRedo: this.future.length > 0 });
+    this.set({ frames, n, dirty: rows !== this.savedRows, canUndo: this.past.length > 0, canRedo: this.future.length > 0 });
   }
   commit(rows: Rows, selected?: Iterable<number>) {
     if (rows === this.state.rows) return;
@@ -108,7 +107,7 @@ class Store {
   }
   undo() { const r = this.past.pop(); if (r) { this.future.push(this.state.rows); this.set({ rows: r, selected: new Set() }); this.refresh(); } }
   redo() { const r = this.future.pop(); if (r) { this.past.push(this.state.rows); this.set({ rows: r, selected: new Set() }); this.refresh(); } }
-  setCar(car: AppModelId) { this.set({ car }); this.refresh(); }
+  setLineup(lineup: Lineup) { this.set({ lineup }); saveLineup(lineup); }
   select(ids: Iterable<number>) { this.set({ selected: new Set(ids) }); }
 
   private each(edit: Edit): Rows {

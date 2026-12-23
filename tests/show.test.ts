@@ -2,6 +2,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { blankXsq, parseXsq, writeXsq } from '@/show/xsq';
+import { readLineup } from '@/app/lineup';
 import { lightsOf, render } from '@/show/render';
 import { canRender } from '@/show/effects';
 import { readFseq, writeFseq } from '@/show/fseq';
@@ -40,3 +41,11 @@ describe.each(['ex1', 'ex2', 'ex6', 'ex7', 'wii-sports'].filter((n) => existsSyn
   it('writes a readable fseq', () => expect(readFseq(writeFseq(mine.frames, mine.n, 'a.wav')).frames).toEqual(mine.frames));
 });
 it('makes a blank show', () => { const s = parseXsq(blankXsq('/a & b.wav', 10_010)); expect(s.durationMs).toBe(10_000); expect(s.media).toBe('/a & b.wav'); expect(s.models.length).toBeGreaterThan(100); });
+describe('the saved lineup', () => {
+  it('comes back as it was', () => { const l = { cars: 'YCy', paints: ['DeepBlue', 'PearlWhite', 'Red'] }; expect(readLineup(JSON.stringify(l))).toEqual(l); });
+  it('fills in missing paints', () => expect(readLineup('{"cars":"XS","paints":["Red",4]}')).toEqual({ cars: 'XS', paints: ['Red', 'PearlWhite'] }));
+  it('falls back to one Model Y, in the paint it had', () => {
+    for (const bad of [null, '', 'null', '{"cars":"YYYYYY"}', '{"cars":"Q"}']) expect(readLineup(bad)).toEqual({ cars: 'y', paints: ['PearlWhite'] });
+    expect(readLineup(null, 'DeepBlue').paints).toEqual(['DeepBlue']);
+  });
+});

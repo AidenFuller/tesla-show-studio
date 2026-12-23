@@ -7,9 +7,11 @@ import { timingKey, type Fx, type Rows } from '@/show/xsq';
 const SIDE = 196, RULER = 24, WAVE = 44, TRACK = 18, TOP = RULER + WAVE + TRACK, ROW = 26, HEAD = 26;
 const INK = '#e9ebee', DIM = '#8c939e', FAINT = '#59606b', LINE = '#23272e', PANEL = '#14171c', BG = '#0e1014', HOT = '#6cb8ff';
 const MOVE_COLOUR = ['#49b98a', '#c58af0', '#e09a4e', '#7d8592'];
+/** Scrubbing this close to the right edge scrolls, px. */
+const EDGE = 28;
 const LAMP: Record<string, string> = { Rear: '#ff5a50', turn: '#ffb03a' };
 type Hit = { row: Row; y: number; fx?: Fx; edge?: 'start' | 'end' };
-type Drag = { kind: 'pan-time' } | { kind: 'move' | 'start' | 'end'; from: number; rows: Rows; anchor: number } | { kind: 'draw'; key: string; from: number; to: number } | { kind: 'box'; x: number; y: number; x2: number; y2: number; keep: ReadonlySet<number> };
+type Drag = { kind: 'pan-time'; moved?: boolean } | { kind: 'move' | 'start' | 'end'; from: number; rows: Rows; anchor: number } | { kind: 'draw'; key: string; from: number; to: number } | { kind: 'box'; x: number; y: number; x2: number; y2: number; keep: ReadonlySet<number> };
 
 export class Timeline {
   private readonly g: CanvasRenderingContext2D;
@@ -22,19 +24,27 @@ export class Timeline {
   private drag: Drag | null = null;
   private preview: Rows | null = null;
   private hover: { x: number; y: number } | null = null;
-  private raf = 0; private lastNow = 0; private lastKey = ''; private fitted: unknown = null;
+  private raf = 0; private lastKey = ''; private fitted: unknown = null;
+  private wasPlaying = false; private reveal = false; private readonly unsubscribe: () => void;
+  private follow = true;           // keep the playhead in view while it plays
+  private barGrab: number | null = null; // where on the scroll bar's thumb it's held, px
+  private lastTick = performance.now();
   onHint: ((text: string) => void) | undefined;
 
-  constructor(private readonly canvas: HTMLCanvasElement) {
+  constructor(private readonly canvas: HTMLCanvasElement, private readonly bar: HTMLElement) {
     this.g = canvas.getContext('2d')!;
     canvas.addEventListener('pointerdown', this.down); canvas.addEventListener('pointermove', this.move);
     canvas.addEventListener('pointerup', this.up); canvas.addEventListener('pointercancel', this.cancel);
     canvas.addEventListener('pointerleave', () => { this.hover = null; this.onHint?.(''); });
     canvas.addEventListener('wheel', this.wheel, { passive: false });
+    bar.addEventListener('pointerdown', this.barDown); bar.addEventListener('pointermove', this.barMove);
+    bar.addEventListener('pointerup', this.barUp); bar.addEventListener('pointercancel', this.barUp);
+    // a seek or the start of play brings the playhead into view; pausing doesn't
+    this.unsubscribe = store.player.subscribe(() => { const p = store.player.playing; if (p || !this.wasPlaying) this.reveal = true; this.wasPlaying = p; });
     const tick = () => { this.raf = requestAnimationFrame(tick); this.draw(); };
     tick();
   }
-  dispose() { cancelAnimationFrame(this.raf); }
+  dispose() { cancelAnimationFrame(this.raf); this.unsubscribe(); }
   private x(ms: number) { return SIDE + (ms / 1000 - this.left) * this.px; }
   private ms(x: number) { return ((x - SIDE) / this.px + this.left) * 1000; }
   private get length() { return (store.state.seq?.durationMs ?? 0) / 1000; }
@@ -43,7 +53,41 @@ export class Timeline {
     this.left = Math.max(0, Math.min(this.left, Math.max(0, this.length + 0.5 - span)));
     this.top = Math.max(0, Math.min(this.top, Math.max(0, this.rows.reduce((s, r) => s + (r.type === 'section' ? HEAD : ROW), 0) - (this.h - TOP) + 20)));
   }
-  zoom(by: number, at = this.x(store.player.now() * 1000)) {
+  /** Looks at another part of the song. The playhead stays where it is, and playback won't pull the view back. */
+  private scrollTo(left: number) { this.left = left; this.follow = false; this.clamp(); }
+  /** The scroll bar's measures: its width, the thumb's, and how many seconds can be scrolled. */
+  private barSize() {
+    const wide = this.bar.clientWidth, span = (this.w - SIDE) / this.px, total = this.length + 0.5;
+    return { wide, thumb: Math.min(wide, Math.max(36, (wide * span) / total)), room: Math.max(0, total - span) };
+  }
+  private barDown = (e: PointerEvent) => {
+    if (!store.state.seq || e.button) return;
+    const x = e.clientX - this.bar.getBoundingClientRect().left, { wide, thumb, room } = this.barSize(), at = room ? ((wide - thumb) * this.left) / room : 0;
+    this.barGrab = x >= at && x <= at + thumb ? x - at : thumb / 2;      // off the thumb: it comes to the pointer
+    this.bar.setPointerCapture(e.pointerId); this.bar.classList.add('held'); this.barMove(e);
+  };
+  private barMove = (e: PointerEvent) => {
+    if (this.barGrab === null) return;
+    const { wide, thumb, room } = this.barSize();
+    if (wide > thumb) this.scrollTo(((e.clientX - this.bar.getBoundingClientRect().left - this.barGrab) / (wide - thumb)) * room);
+  };
+  private barUp = () => { this.barGrab = null; this.bar.classList.remove('held'); };
+  private drawBar(now: number) {
+    const { wide, thumb, room } = this.barSize(), [i, b] = this.bar.children as unknown as [HTMLElement, HTMLElement], on = !!store.state.seq, part = room ? this.left / room : 0;
+    i.style.display = b.style.display = on ? '' : 'none';
+    i.style.width = `${thumb}px`; i.style.left = `${(wide - thumb) * part}px`; b.style.left = `${(wide * now) / (this.length + 0.5)}px`;
+    this.bar.setAttribute('aria-valuenow', String(Math.round(part * 100)));
+  }
+  /** Scrubbing against either end of the ruler carries on through the song. */
+  private scrubOn(dt: number) {
+    if (this.drag?.kind !== 'pan-time' || !this.drag.moved || !this.hover) return;
+    const x = this.hover.x, past = x > this.w - EDGE ? x - this.w + EDGE : x < SIDE ? x - SIDE : 0;
+    if (!past) return;
+    this.left += (Math.max(-1, Math.min(1, past / EDGE)) * 900 * dt) / this.px; this.clamp();
+    store.player.seek(this.ms(Math.max(SIDE, Math.min(this.w, x))) / 1000);
+  }
+  zoom(by: number, at?: number) {
+    if (at === undefined) { const x = this.x(store.player.now() * 1000); at = x >= SIDE && x <= this.w ? x : (SIDE + this.w) / 2; }
     at = Math.max(SIDE, Math.min(this.w, at));
     const t = this.ms(at) / 1000, least = (this.w - SIDE) / (this.length + 0.5);
     this.px = Math.max(least, Math.min(900, this.px * by)); this.left = t - (at - SIDE) / this.px; this.clamp();
@@ -108,7 +152,7 @@ export class Timeline {
       return;
     }
     const ms = this.ms(x);
-    if (d.kind === 'pan-time') store.player.seek(ms / 1000);
+    if (d.kind === 'pan-time') { d.moved = true; store.player.seek(ms / 1000); }
     else if (d.kind === 'draw') d.to = ms;
     else if (d.kind === 'box') { d.x2 = x; d.y2 = y; store.select([...d.keep, ...this.inBox(d)]); }
     else { const moved = Math.abs(ms - d.from) * this.px / 1000 > 3; this.preview = moved ? store.shifted(store.snapped(d.anchor + ms - d.from) - d.anchor, d.kind) : null; }
@@ -137,7 +181,7 @@ export class Timeline {
     e.preventDefault();
     const { x } = this.pos(e), k = e.deltaMode === 1 ? 30 : 1;
     if (e.ctrlKey || e.metaKey) this.zoom(Math.exp(-e.deltaY * k * 0.0022), x);
-    else if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) { this.left += ((e.deltaX || e.deltaY) * k) / this.px; this.clamp(); }
+    else if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) this.scrollTo(this.left + ((e.deltaX || e.deltaY) * k) / this.px);
     else { this.top += e.deltaY * k; this.clamp(); }
   };
   private changed() { this.lastKey = ''; }
@@ -146,21 +190,27 @@ export class Timeline {
     const c = this.canvas, dpr = window.devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight, s = store.state;
     if (!W || !H) return;
     if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); this.lastKey = ''; }
-    this.w = W; this.h = H;
+    const resized = this.w !== W || this.h !== H, tick = performance.now(), dt = Math.min(0.1, (tick - this.lastTick) / 1000);
+    this.w = W; this.h = H; this.lastTick = tick;
     if (s.seq && this.fitted !== s.seq) { this.fitted = s.seq; this.open = {}; this.px = Math.max(60, (W - SIDE) / (this.length + 0.5)); this.left = 0; this.top = 0; this.lastKey = ''; }
-    const now = store.player.now();
-    if (store.player.playing && this.drag?.kind !== 'pan-time') {
+    if (resized && s.seq) this.clamp();
+    this.scrubOn(dt);
+    const now = store.player.now(), playing = store.player.playing;
+    // follow the playhead, unless you've scrolled away: then once it's back in view, or play starts, or it jumps
+    if (playing && this.drag?.kind !== 'pan-time' && this.barGrab === null) {
       const x = this.x(now * 1000);
-      if (x > W - 60 || x < SIDE) { this.left = now - 60 / this.px; this.clamp(); }
+      if ((x >= SIDE && x <= W - 60) || this.reveal) this.follow = true;
+      if (this.follow && (x > W - 60 || x < SIDE)) { this.left = now - 60 / this.px; this.clamp(); }
     }
     // a jump to a time that's off screen brings it into view
-    else if (now !== this.lastNow && !this.drag) { const x = this.x(now * 1000); if (x > W || x < SIDE) { this.left = now - (W - SIDE) / this.px / 3; this.clamp(); } }
-    this.lastNow = now;
+    else if (!playing && this.reveal && !this.drag) { const x = this.x(now * 1000); if (x > W || x < SIDE) { this.left = now - (W - SIDE) / this.px / 3; this.clamp(); } }
+    this.reveal = false;
     const d = this.drag, key = [now, this.left, this.px, this.top, W, H, this.hover?.x, this.hover?.y, d && 'to' in d ? d.to : 0, d && 'x2' in d ? d.x2 + d.y2 : 0].join();
     if (key === this.lastKey && this.drawn === s && this.drawnPreview === this.preview) return;
     this.lastKey = key; this.drawn = s; this.drawnPreview = this.preview;
     const g = this.g; g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.fillStyle = BG; g.fillRect(0, 0, W, H);
+    this.drawBar(now);
     if (!s.seq) return;
     const data = this.preview ?? s.rows;
     this.rows = visibleRows(s.seq, data, this.open);

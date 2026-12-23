@@ -47,13 +47,24 @@ function report(id: AppModelId, fraction: number) {
   for (const l of listeners) l();
 }
 
+/** Has the local server fetch a car it doesn't have yet (tools/cars.ts). */
+async function download(id: AppModelId): Promise<boolean> {
+  return (await fetch(`/api/cars?car=${id}`, { method: 'POST', headers: { 'x-show-studio': '1' } })).ok;
+}
+
 /** The model, or undefined when it couldn't be loaded. */
 export function loadModel(id: AppModelId): Promise<GLTF | undefined> {
   if (!parsed.has(id)) {
     report(id, 0);
-    parsed.set(id, fetchModelFile(FILES[id], (f) => report(id, f))
+    const get = () => fetchModelFile(FILES[id], (f) => report(id, f));
+    parsed.set(id, get()
+      .then(async (b) => b ?? ((await download(id)) ? get() : undefined))
       .then((b) => (b ? parseAppModel(b) : undefined))
       .catch(() => undefined)
+      .then((gltf) => {
+        if (!gltf) parsed.delete(id);        // so picking the car again tries again
+        return gltf;
+      })
       .finally(() => report(id, 1)));
   }
   return parsed.get(id)!;
