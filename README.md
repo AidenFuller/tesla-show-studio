@@ -38,6 +38,11 @@ aren't drawn, and **Export for USB leaves them out**: render those shows in xLig
 The car models are Tesla's property. They're for previews on your own computer: `public/models` and `dist` are
 ignored by git, and neither should be shared or hosted.
 
+## Acknowledgements
+
+This project builds on [Carreographer](https://github.com/MatthewHager/carreographer) by Matthew Hager. The 3D car
+preview, the playback engine and the lineup of cars come from it, and the car models are downloaded from its releases.
+
 ## License
 
 MIT (`LICENSE`). The parts from Carreographer are under its own MIT license (`LICENSE-carreographer`). Neither
